@@ -1,19 +1,23 @@
 # 🔐 Gatekeeper: one sign-in for a family of products
 
-> A standalone authentication service that four products signed in through (tell.guru, PullMyBeer, Pin & Grin and the castle), while they still had accounts. It has since been retired along with the accounts. The engineering is what's worth showing.
+> A standalone identity and authentication service. Four products signed in through it while they still had accounts: tell.guru, PullMyBeer, Pin & Grin and the castle. It's retired now, along with the accounts. The engineering is what's worth showing.
 
-> ℹ️ **Portfolio showcase.** This repository presents the architecture and selected engineering of the service. It is **source-available, not open-source**: see [LICENSE](./LICENSE). The snippets are trimmed from the real code; the full code, tests and infrastructure are private.
+> ℹ️ **Portfolio showcase.** This repository shows the architecture and some of the engineering of the service. It is **source-available, not open-source**: see [LICENSE](./LICENSE). The snippets are trimmed from the real code. The full code, tests and infrastructure are private.
 
 ---
 
 ## What it was
 
-Each product had its own backend, and none of them wanted to own passwords, email addresses or sessions. So one small Spring Boot service did it for all of them: it sent the sign-in letter, kept the accounts and issued the tokens. The products never shared a secret with it. They fetched its public key and checked signatures on their own.
+Each product had its own backend, and none of them wanted to own passwords, email addresses or sessions. So one small Spring Boot service did it for all of them. It sent the sign-in letter, kept the accounts and issued the tokens.
+
+The products never shared a secret with it. They fetched its public key and checked the signatures themselves.
 
 - **Passwordless sign-in:** one magic link, one letter for every product.
-- **Anonymous visitors** got a token too, so a product could count and rate-limit them without asking for an address.
+- **Anonymous visitors** got a token too. A product could count them and rate-limit them without asking for an address.
 - **Sessions:** 15-minute access tokens, 30-day refresh tokens rotated on every use, and a hard 90-day ceiling.
-- **Product backends** could ask for a subject's address over a separate internal port, and nobody else could.
+- **Product backends** could ask for a user's address over a separate internal port. Nobody else could.
+
+**Its life, in short:** designed as a shared service, plugged into four products, run in production, and retired when the last product dropped accounts.
 
 ---
 
@@ -40,22 +44,46 @@ graph TD
 
 ## Tech stack
 
-![Java](https://img.shields.io/badge/Java-21-437291?logo=openjdk&logoColor=white)
-![Spring Boot](https://img.shields.io/badge/Spring_Boot-3.3-6DB33F?logo=springboot&logoColor=white)
-![Spring Data JPA](https://img.shields.io/badge/Spring_Data-JPA-6DB33F?logo=spring&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Flyway-336791?logo=postgresql&logoColor=white)
-![JJWT](https://img.shields.io/badge/JJWT-RS256_·_JWKS-000000?logo=jsonwebtokens&logoColor=white)
-![Bucket4j](https://img.shields.io/badge/Bucket4j-rate_limiting-orange)
-![Testcontainers](https://img.shields.io/badge/Testcontainers-PostgreSQL-2496ed?logo=docker&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Traefik-2496ed?logo=docker&logoColor=white)
+| Area | Technologies |
+|---|---|
+| Language | Java 21 |
+| Framework | Spring Boot 3.3 (Spring MVC, plain servlet filters, no Spring Security) |
+| Persistence | PostgreSQL, Spring Data JPA |
+| Migrations | Flyway |
+| Tokens | JJWT: RS256, JWKS |
+| Crypto | AES-GCM, HMAC-SHA256, SHA-256 |
+| Rate limiting | Bucket4j, Caffeine |
+| Testing | JUnit 5, Testcontainers (PostgreSQL) |
+| Infrastructure | Docker, Traefik |
+
+---
+
+## Threat model at a glance
+
+| Threat | What stands in the way |
+|---|---|
+| A stolen refresh token | Rotation, replay detection after the grace window, the whole session revoked |
+| A magic link used twice | Spent in one conditional update |
+| A magic link opened by someone else | Bound to the requesting browser by a cookie |
+| Guessing which addresses have accounts | The same answer and the same letter either way |
+| A forged token | RS256, the algorithm pinned by the key type |
+| A refresh token used as an access token | A different audience and a `type` claim |
+| A database leak | Addresses encrypted with AES-GCM |
+| Lookups giving the addresses away | A separate HMAC key just for lookups |
+| Request floods | Rate limits on two keys at once |
+| The internal API reached from outside | Its own port, not published, and a filter on both ports |
 
 ---
 
 ## Engineering highlights
 
-### 🔁 Refresh-token rotation that tells a second tab from a thief
+### 🔁 Refresh-token rotation with a grace window
 
-Every refresh rotates the token: the old one's hash goes into a denylist and a new pair is issued. The trouble is that perfectly innocent clients replay a just-rotated token all the time: two tabs waking up together, a double reload, a retry after a timeout. So a token presented again **within 60 seconds** of its rotation is forgiven. One presented again **after** that is treated as stolen, and the **whole session** is revoked, not just the token. Refusing only the token presented would leave the thief, who rotated first and now holds a different one, signed in.
+Every refresh rotates the token. The old token's hash goes into a denylist, and a new pair is issued.
+
+The trouble is that innocent clients replay a just-rotated token all the time. Two tabs wake up together. Someone reloads twice. A request is retried after a timeout. So a token presented again **within 60 seconds** of its rotation is accepted. One presented again **after** that is treated as stolen, and the **whole session** is revoked, not just that token. Refusing only the token presented would leave the thief signed in, because the thief rotated first and holds a different one.
+
+**This is a trade-off, not magic.** Inside the 60 seconds, the service can't tell a second tab from an attacker with the same token. Both get a new pair, so for a moment one session can have two branches. The window buys working tabs. The price is that a replay is only caught once the window is over.
 
 ```java
 @Transactional(noRollbackFor = UnauthorizedException.class)
@@ -66,10 +94,10 @@ public TokenPair refreshTokens(String refreshToken, String clientIp) {
   RevokedRefreshToken revoked = revokedRefreshTokenRepository.findById(tokenHash).orElse(null);
   if (revoked != null) {
     if (revoked.getCreatedAt().isBefore(Instant.now().minus(ROTATION_GRACE))) {
-      revokeSession(sessionId, subjectId);   // a stolen token ends the whole chain
+      revokeSession(sessionId, subjectId);   // a late replay ends the whole chain
       throw new UnauthorizedException("Refresh token was revoked");
     }
-    // rotation race: the same token seconds later — a second tab, not a thief
+    // inside the grace window: accepted, nothing new to revoke
   } else {
     // the token hash is the primary key: of two simultaneous requests, the loser
     // inserts nothing, so the race is settled by the database, not by a caught exception
@@ -79,18 +107,18 @@ public TokenPair refreshTokens(String refreshToken, String clientIp) {
 }
 ```
 
-Two details that took longer than the rest:
+Two details took longer than everything else:
 
-- **`noRollbackFor`.** The revocation is written and then an exception is thrown. With Spring's default rollback rule, the throw would take the revocation row with it: the victim gets a 401, and the thief's token goes on refreshing.
-- **No caught unique-violation.** A duplicate-key exception leaves the transaction rollback-only, so the very race the grace window forgives would still surface as a 500 at commit. The insert declines the duplicate instead, and the call returns zero rows.
+- **`noRollbackFor`.** The revocation is written, and then an exception is thrown. With Spring's default rollback rule, the exception would take the revocation row with it. The victim would get a 401, and the thief's token would go on refreshing.
+- **No caught unique-violation.** A duplicate-key exception marks the transaction rollback-only. So the very race the grace window allows would still come back as a 500 at commit. Instead, the insert quietly declines the duplicate, and the call returns zero rows.
 
-Rotation renews the expiry every time, so a session that's used regularly never reaches its 30 days. Without an **absolute 90-day ceiling**, a stolen token kept quietly alive would be immortal.
+Rotation renews the expiry every time, so a session that's used regularly never reaches its 30 days. Without an **absolute 90-day ceiling**, a stolen token kept quietly alive would live forever.
 
 ### ✉️ A magic link that's single-use, browser-bound and doesn't enumerate
 
-The link's token is stored only as a SHA-256 hash and lives 15 minutes. It's spent in **one conditional update** before anything is read back. "Check it's unused, then mark it used" as two steps lets two simultaneous requests both pass, and here simultaneous requests are the normal case: mail clients prefetch links and people double-tap.
+The link's token is stored only as a SHA-256 hash, and it lives 15 minutes. It's spent in **one conditional update**, before anything is read back. "Check it's unused, then mark it used" in two steps would let two requests at the same moment both pass. And here that's the normal case: mail clients prefetch links, and people double-tap.
 
-The link is also **bound to the browser that asked for it** through a challenge cookie. The cookie is checked *before* the link is spent, so a click in the wrong browser doesn't burn a link its owner hasn't used yet.
+The link is also **bound to the browser that asked for it**, through a challenge cookie. The cookie is checked *before* the link is spent. So a click in the wrong browser doesn't burn a link its owner hasn't used yet.
 
 ```java
 @Transactional
@@ -112,11 +140,17 @@ public User verify(String rawToken, String challenge) {
 }
 ```
 
-A link that never existed, one already spent and one expired all get **the same message**. Telling them apart would tell whoever is guessing which of their guesses was once real. Requesting a link answers identically whether or not the address has an account.
+The cookie protects against a link opened in another browser. It doesn't protect a mailbox or a browser that's already compromised, and it isn't a second factor.
+
+A link that never existed, one already spent and one expired all get **the same message**. Telling them apart would tell a guesser which guesses were once real.
+
+Asking for a link doesn't enumerate either. A link is sent to any address, and the account is only created when the link is opened. So the answer, the status and the letter are the same whether or not the address has an account.
 
 ### 🔑 RS256 + JWKS, so products verify without a shared secret
 
-Tokens are signed with an RSA private key that never leaves the service. Product backends fetch the public key from `/.well-known/jwks.json` and verify locally. Verifying with an RSA key also pins the algorithm family, which closes the classic **RS256 → HS256 downgrade** (a token signed with HMAC, using the public key bytes as the "secret").
+Tokens are signed with an RSA private key that never leaves the service. Product backends fetch the public key from `/.well-known/jwks.json` and verify locally. Each key is published with a `kid`, its own thumbprint, so the same key always has the same name.
+
+Verifying with an RSA key also pins the algorithm family. That closes the classic **RS256 → HS256 downgrade**, where a token is signed with HMAC using the public key's bytes as the "secret".
 
 ```java
 public Claims parse(String token) {
@@ -129,30 +163,48 @@ public Claims parse(String token) {
 }
 ```
 
+**Audiences, on purpose.** All access tokens share one audience for the whole family. A registered user had the same rights in every product, so an audience per product would have restricted nothing. It would only have forced multi-audience tokens or one token per product. Refresh tokens are different. They carry the service itself as their audience and a `type` claim of `refresh`. So a 30-day refresh token is refused by every product, without each product having to remember to check.
+
 ### 🗝️ Email addresses encrypted, with a separate key for lookups
 
-Addresses are stored with **AES-GCM** (a random 12-byte IV per value). Looking an address up uses an **HMAC-SHA256** of it under a different key. The two keys are independent on purpose: the encryption key can be rotated without invalidating every lookup hash, and a leak of one doesn't compromise the other. Logs only ever see a masked address.
+Addresses are trimmed and lower-cased first, so the same address typed differently is still the same address. Then they're stored with **AES-GCM**, with a random 12-byte IV for every value. Looking an address up uses an **HMAC-SHA256** of it, under a different key.
+
+The two keys are separate on purpose. A leak of one doesn't give away the other. Logs only ever see a masked address.
 
 ### 🚪 Two ports, and neither admits the other exists
 
-The internal API, which lets a product backend ask for a subject's address, listens on a separate port that's only reachable on the Docker network. A filter keeps the two apart **in both directions**: `/internal` only on the internal port, and nothing *but* `/internal` there, with a 404 either way so the public side doesn't learn the path exists.
+The internal API lets a product backend ask for a user's address. It listens on a separate port. That port isn't published by Docker and has no Traefik route, so only containers on the same Docker network can reach it.
 
-The path is checked the way Spring will route it, decoded and with `;parameters` stripped, rather than as the raw URI: `/internal;x=1/users/…` doesn't *start with* `/internal/` as a string, but it reaches the same controller.
+A filter also keeps the two ports apart **in both directions**. `/internal` exists only on the internal port, and nothing *but* `/internal` exists there. The answer is a 404 either way, so the public side doesn't learn the path exists.
+
+The filter checks the path the way Spring will route it: decoded, and with `;parameters` stripped. Not the raw URI. `/internal;x=1/users/…` doesn't *start with* `/internal/` as a string, but it reaches the same controller. There's a test for exactly that. It's one known trick covered, not every kind of path confusion, which is why the port isn't reachable from outside in the first place.
 
 ### Other things worth a mention
 
-- **Rate limits that need two things changed at once.** Magic-link requests are limited per email *and* per IP, anonymous-token minting per device id *and* per IP (IPv6 collapsed to `/64`), all with Bucket4j. Getting a fresh bucket takes a new address *and* a new IP at the same time.
-- **The real client IP** is read from a trusted hop count in `X-Forwarded-For`, never the spoofable leftmost entry.
-- **Kinds survive rotation.** Refreshing never quietly promotes an anonymous visitor to a registered one, or the reverse.
+- **Rate limits on two keys at once.** Magic-link requests are limited per email *and* per IP. Anonymous tokens are limited per device id *and* per IP, with IPv6 grouped by `/64`. A fresh bucket needs a new address *and* a new IP at the same time. The buckets live in memory (Bucket4j and Caffeine). That's fine for a single instance, but several instances would each count on their own.
+- **The real client IP** is read from a trusted hop count in `X-Forwarded-For`, never from the leftmost entry, which the client controls.
+- **The kind survives rotation.** Refreshing never quietly turns an anonymous visitor into a registered one, or the other way round.
 - **`Cache-Control: no-store`** on every response that carries a token.
-- **A nightly cleanup job** removes expired links and denylist rows, so the tables don't grow forever.
-- **Tests against a real PostgreSQL** via Testcontainers, including the refresh-and-verify races above, so the transaction behaviour is tested on the database it actually runs on.
+- **A nightly cleanup job** removes expired links and old denylist rows, so the tables don't grow forever.
+
+---
+
+## Tests
+
+The tests run with JUnit 5. The concurrency and transaction tests use a **real PostgreSQL through Testcontainers**, not a mock repository, so the races are tested on the database the service actually ran on. Some of what's covered:
+
+- **Concurrency:** two tabs refreshing the same token together both get an answer; one address verified twice at the same moment ends up as one account.
+- **Rotation and replay:** a new token on every rotation; a reused token accepted inside the grace window and refused after it; a late replay revokes the whole session, and the revocation outlives every token of that session.
+- **Sessions:** the absolute ceiling; logout revokes the session; an access token can't be traded for a refresh token.
+- **Magic links:** no account is created just by asking; the wrong browser is refused and the link stays unspent.
+- **Tokens:** a foreign signature or an edited payload is refused; access and refresh tokens carry different audiences; the published key rebuilds into the original.
+- **The two ports:** the internal API isn't there on the public port, not even through path parameters; the internal port serves nothing else; unknown or missing keys are refused.
 
 ---
 
 ## Why it was retired
 
-The products it served stopped needing accounts. A tarot reading doesn't need to know who asked, a beer prophecy doesn't need to know who's thirsty, and a voodoo doll is happy living in your browser. So the products dropped sign-in, and the service had nothing left to guard. It ran in production until then; this repository is what's left of it.
+The products it served stopped needing accounts. A tarot reading doesn't need to know who asked, a beer prophecy doesn't need to know who's thirsty, and a voodoo doll is happy living in your browser. So the products dropped sign-in, and the service had nothing left to guard. It ran in production until then. This repository is what's left of it.
 
 ---
 
